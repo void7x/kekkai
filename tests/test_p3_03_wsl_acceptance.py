@@ -53,11 +53,11 @@ def _valid_properties() -> dict[str, str]:
 
 class WslAcceptanceHelperTests(unittest.TestCase):
     def test_windows_wsl_version_utf16le_output_is_decoded(self):
-        raw = "WSL version: 2.7.12.0\\r\\nKernel version: 6.18.33.2\\r\\n".encode("utf-16-le")
+        raw = "WSL version: 2.7.12.0\r\nKernel version: 6.18.33.2\r\n".encode("utf-16-le")
         decoded = _decode_host_text(raw)
         self.assertIn("WSL version: 2.7.12.0", decoded)
         self.assertIn("Kernel version: 6.18.33.2", decoded)
-        self.assertNotIn("\\x00", decoded)
+        self.assertNotIn("\x00", decoded)
 
     def test_normal_exit_authorization_closes_systemd_run_stdin(self):
         stream = io.BytesIO()
