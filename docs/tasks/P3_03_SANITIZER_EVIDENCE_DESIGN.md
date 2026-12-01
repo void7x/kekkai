@@ -1,6 +1,6 @@
 # P3-03 Design: Bounded ASan/UBSan Evidence Collection
 
-**Status:** Owner-approved for implementation. WSL 2 feasibility probes passed for memory, swap, task limits, read-only cgroup controls and descendant cleanup. CPU quota readback remains a pre-execution implementation check.  
+**Status:** Owner-approved for implementation. Harmless WSL 2 probes have verified memory, swap, task and CPU limits, read-only cgroup controls and read-only bind mounts. The repeatable service-boundary gate and collector-level acceptance remain in progress.  
 **Base:** development at 64db5c3050fd68ac601dd189b89b1c6e3f574e0e  
 **Feature branch:** feature/p3-03-sanitizer-evidence  
 **Original reviewed draft:** 48ea0ab19467844a997152566e2c8ecca591d067  
@@ -352,6 +352,20 @@ Mocks do not satisfy this gate. On the actual supported WSL 2 environment, use o
 - The test records configured/effective properties, cgroup readings, memory/swap events and cleanup result.
 
 If WSL lacks any property or permission boundary, record the blocked result. Do not enable controllers manually, alter parent/system cgroups, run the target as root or replace the gate with a weaker approximation.
+
+### Repeatable harmless WSL service-boundary runner
+
+From the repository root, run the following as the normal WSL user (the script uses non-interactive sudo only for the system manager):
+
+```bash
+python3 scripts/accept_p3_03_wsl.py
+```
+
+The runner creates uniquely named transient system services and a temporary text fixture. It checks the manager's fixed service policy, effective limits from inside a DynamicUser service, read-only bind behavior, normal service exit, an explicit service stop, runtime timeout, termination of a direct child and a `setsid` child, cgroup emptiness, selected parent-cgroup resource values, and attempt-owned runtime cleanup. It prints a structured JSON report. If cleanup cannot be positively verified, it reports failure and preserves uncertain runtime state rather than manually deleting it.
+
+The runner never reads or executes an imported testcase and does not call `collect_sanitizer_evidence`. Its explicit-stop test verifies the system-manager stop/descendant-cleanup path, not the collector's own SIGINT/SIGTERM handler. Collector-level interruption, event-stream publication, recovery and database-commit acceptance remain separate gates and must not be marked complete from this runner alone.
+
+The collector does not set or require `CPUAccounting=yes`: systemd 259 reports that setting as deprecated/ignored on the tested unified-cgroup setup. CPU enforcement remains mandatory and is verified from the manager's `CPUQuotaPerSecUSec`/`CPUQuotaPeriodUSec` readback and the guard's effective `cpu.max` value.
 
 ### Collection, recovery and database tests
 
