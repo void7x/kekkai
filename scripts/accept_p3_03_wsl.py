@@ -28,7 +28,7 @@ SYSTEMCTL = Path("/usr/bin/systemctl")
 PYTHON = Path("/usr/bin/python3")
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 BASE_PROPERTIES = (
-    "LoadState", "ActiveState", "SubState", "Result", "MainPID", "ControlGroup",
+    "LoadState", "ActiveState", "SubState", "Result", "MainPID", "ControlPID", "ControlGroup",
     "MemoryCurrent", "MemoryPeak", "MemorySwapCurrent", "CPUUsageNSec", "TasksCurrent",
     "Type", "DynamicUser", "NoNewPrivileges", "CapabilityBoundingSet", "Delegate",
     "ProtectControlGroups", "ProtectSystem", "ProtectHome", "PrivateTmp",
