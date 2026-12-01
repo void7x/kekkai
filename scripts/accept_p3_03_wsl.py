@@ -1,0 +1,683 @@
+#!/usr/bin/env python3
+"""Run harmless, real WSL/systemd acceptance probes for KEKKAI P3-03.
+
+This gate never imports or executes an evidence-store testcase. It verifies the
+system-managed service boundary with generated Python workers and a temporary
+read-only text file. It does not replace collector/database acceptance tests.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import resource
+import selectors
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+SUDO = Path("/usr/bin/sudo")
+SYSTEMD_RUN = Path("/usr/bin/systemd-run")
+SYSTEMCTL = Path("/usr/bin/systemctl")
+PYTHON = Path("/usr/bin/python3")
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+BASE_PROPERTIES = (
+    "LoadState", "ActiveState", "SubState", "Result", "MainPID", "ControlGroup",
+    "Type", "DynamicUser", "NoNewPrivileges", "CapabilityBoundingSet", "Delegate",
+    "ProtectControlGroups", "ProtectSystem", "ProtectHome", "PrivateTmp",
+    "MemoryAccounting", "MemoryMax", "MemorySwapMax", "CPUQuotaPerSecUSec",
+    "CPUQuotaPeriodUSec", "TasksMax", "KillMode", "LimitCORE", "SendSIGKILL",
+    "RuntimeDirectoryPreserve", "RemainAfterExit", "RuntimeMaxUSec", "TimeoutStopUSec",
+)
+ACTIVE_UNITS: set[str] = set()
+INTERRUPTED = False
+
+
+class AcceptanceError(RuntimeError):
+    pass
+
+
+def _signal_handler(signum: int, _frame: Any) -> None:
+    global INTERRUPTED
+    INTERRUPTED = True
+    raise KeyboardInterrupt(f"received signal {signum}")
+
+
+def _run(
+    argv: list[str],
+    *,
+    timeout: float = 5,
+    privileged: bool = False,
+    check: bool = True,
+) -> subprocess.CompletedProcess[bytes]:
+    command = ([str(SUDO), "-n"] if privileged else []) + argv
+    try:
+        result = subprocess.run(
+            command,
+            cwd="/",
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            check=False,
+            shell=False,
+            close_fds=True,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise AcceptanceError(f"Command failed to complete: {command[0]}: {exc}") from exc
+    if check and result.returncode != 0:
+        detail = result.stderr.decode("utf-8", errors="replace")[-1500:]
+        raise AcceptanceError(f"Command exited {result.returncode}: {command!r}: {detail}")
+    return result
+
+
+def _properties(unit: str) -> dict[str, str]:
+    argv = [str(SYSTEMCTL), "show", "--no-pager"]
+    argv.extend("--property=" + name for name in BASE_PROPERTIES)
+    argv.append(unit)
+    result = _run(argv, privileged=True, check=False)
+    if result.returncode != 0:
+        return {"show_error": result.stderr.decode("utf-8", errors="replace")[:1500]}
+    parsed: dict[str, str] = {}
+    for line in result.stdout.decode("utf-8", errors="replace").splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            parsed[key] = value
+    return parsed
+
+
+def _usec(value: str | None) -> int | None:
+    if not value:
+        return None
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)(ns|us|µs|ms|s|min|h|d)", value)
+    if not match:
+        return None
+    number = float(match.group(1))
+    multiplier = {
+        "ns": 0.001, "us": 1, "µs": 1, "ms": 1000,
+        "s": 1_000_000, "min": 60_000_000,
+        "h": 3_600_000_000, "d": 86_400_000_000,
+    }[match.group(2)]
+    result = number * multiplier
+    return int(result) if result.is_integer() else None
+
+
+def _manager_issues(properties: dict[str, str], runtime_seconds: int) -> list[str]:
+    expected = {
+        "LoadState": "loaded",
+        "ActiveState": "active",
+        "SubState": "running",
+        "Type": "exec",
+        "DynamicUser": "yes",
+        "NoNewPrivileges": "yes",
+        "CapabilityBoundingSet": "",
+        "Delegate": "no",
+        "ProtectControlGroups": "yes",
+        "ProtectSystem": "strict",
+        "ProtectHome": "yes",
+        "PrivateTmp": "yes",
+        "MemoryAccounting": "yes",
+        "MemorySwapMax": "0",
+        "TasksMax": "32",
+        "KillMode": "control-group",
+        "LimitCORE": "0",
+        "SendSIGKILL": "yes",
+        "RuntimeDirectoryPreserve": "yes",
+        "RemainAfterExit": "yes",
+    }
+    issues = []
+    for key, wanted in expected.items():
+        if properties.get(key) != wanted:
+            issues.append(f"{key}: expected {wanted!r}, got {properties.get(key)!r}")
+    try:
+        memory_max = int(properties.get("MemoryMax", ""))
+    except ValueError:
+        memory_max = -1
+    if memory_max != 1024 * 1024 * 1024:
+        issues.append(f"MemoryMax: expected 1073741824, got {properties.get('MemoryMax')!r}")
+    if _usec(properties.get("CPUQuotaPerSecUSec")) != 600_000:
+        issues.append(f"CPUQuotaPerSecUSec: got {properties.get('CPUQuotaPerSecUSec')!r}")
+    if _usec(properties.get("CPUQuotaPeriodUSec")) != 100_000:
+        issues.append(f"CPUQuotaPeriodUSec: got {properties.get('CPUQuotaPeriodUSec')!r}")
+    if _usec(properties.get("RuntimeMaxUSec")) != runtime_seconds * 1_000_000:
+        issues.append(f"RuntimeMaxUSec: expected {runtime_seconds}s, got {properties.get('RuntimeMaxUSec')!r}")
+    if _usec(properties.get("TimeoutStopUSec")) != 1_000_000:
+        issues.append(f"TimeoutStopUSec: expected 1s, got {properties.get('TimeoutStopUSec')!r}")
+    try:
+        main_pid = int(properties.get("MainPID", "0"))
+    except ValueError:
+        main_pid = 0
+    if main_pid <= 1:
+        issues.append(f"MainPID is not a live service process: {properties.get('MainPID')!r}")
+    if not properties.get("ControlGroup", "").startswith("/system.slice/"):
+        issues.append(f"Unexpected ControlGroup: {properties.get('ControlGroup')!r}")
+    return issues
+
+
+def _snapshot_parent_cgroups() -> dict[str, dict[str, str]]:
+    snapshot: dict[str, dict[str, str]] = {}
+    for relative in (Path("."), Path("system.slice")):
+        directory = CGROUP_ROOT / relative
+        values: dict[str, str] = {}
+        for name in ("memory.max", "memory.swap.max", "cpu.max", "pids.max"):
+            path = directory / name
+            try:
+                values[name] = path.read_text(encoding="ascii").strip()
+            except OSError:
+                values[name] = "<unavailable>"
+        snapshot[str(relative)] = values
+    return snapshot
+
+
+def _cgroup_empty(cgroup: str | None) -> bool:
+    if not cgroup or not cgroup.startswith("/system.slice/") or ".." in Path(cgroup).parts:
+        return False
+    path = CGROUP_ROOT / cgroup.lstrip("/")
+    if not path.exists():
+        return True
+    try:
+        events = (path / "cgroup.events").read_text(encoding="ascii")
+    except OSError:
+        return False
+    return "populated 0" in events.splitlines()
+
+
+def _read_json_line(process: subprocess.Popen[bytes], timeout: float) -> dict[str, Any]:
+    if process.stdout is None:
+        raise AcceptanceError("systemd-run stdout pipe is unavailable")
+    selector = selectors.DefaultSelector()
+    try:
+        selector.register(process.stdout, selectors.EVENT_READ)
+        if not selector.select(timeout):
+            raise AcceptanceError("Timed out waiting for the harmless worker readiness report")
+        line = process.stdout.readline()
+    finally:
+        selector.close()
+    if not line:
+        if process.poll() is not None and process.stderr is not None:
+            detail = process.stderr.read().decode("utf-8", errors="replace")[-1500:]
+            raise AcceptanceError(f"systemd-run exited before worker readiness: {detail}")
+        raise AcceptanceError("Worker closed its output before sending readiness")
+    try:
+        value = json.loads(line)
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise AcceptanceError(f"Worker emitted an invalid readiness report: {line!r}") from exc
+    if not isinstance(value, dict):
+        raise AcceptanceError("Worker readiness report is not a JSON object")
+    return value
+
+
+def _start_service(
+    unit: str,
+    worker_code: str,
+    runtime_seconds: int,
+    *,
+    runtime_name: str | None = None,
+    bind_source: Path | None = None,
+    bind_destination: Path | None = None,
+) -> subprocess.Popen[bytes]:
+    argv = [
+        str(SYSTEMD_RUN), "--system", "--quiet", "--pipe",
+        "--unit=" + unit, "--service-type=exec",
+    ]
+    properties = [
+        "DynamicUser=yes",
+        "NoNewPrivileges=yes",
+        "CapabilityBoundingSet=",
+        "Delegate=no",
+        "ProtectControlGroups=strict",
+        "ProtectSystem=strict",
+        "ProtectHome=yes",
+        "PrivateTmp=yes",
+        "MemoryAccounting=yes",
+        "MemoryMax=1G",
+        "MemorySwapMax=0",
+        "CPUQuota=60%",
+        "CPUQuotaPeriodSec=100ms",
+        "TasksMax=32",
+        f"RuntimeMaxSec={runtime_seconds}s",
+        "KillMode=control-group",
+        "TimeoutStopSec=1s",
+        "SendSIGKILL=yes",
+        "LimitCORE=0",
+        "RemainAfterExit=yes",
+    ]
+    if runtime_name:
+        properties.extend((
+            f"RuntimeDirectory={runtime_name}",
+            "RuntimeDirectoryMode=0700",
+            "RuntimeDirectoryPreserve=yes",
+        ))
+    if bind_source is not None and bind_destination is not None:
+        properties.append(f"BindReadOnlyPaths={bind_source}:{bind_destination}")
+    if runtime_name:
+        properties.append(f"WorkingDirectory=/run/{runtime_name}")
+    argv.extend("--property=" + value for value in properties)
+    argv.extend((str(PYTHON), "-c", worker_code))
+    try:
+        process = subprocess.Popen(
+            [str(SUDO), "-n", *argv],
+            cwd="/",
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            shell=False,
+            close_fds=True,
+            bufsize=0,
+        )
+    except OSError as exc:
+        raise AcceptanceError(f"Cannot start systemd-run: {exc}") from exc
+    ACTIVE_UNITS.add(unit)
+    return process
+
+
+def _finish_pipe(process: subprocess.Popen[bytes], token: bytes | None, timeout: float = 8) -> tuple[int, bytes, bytes]:
+    if process.stdin is not None:
+        try:
+            if token:
+                process.stdin.write(token)
+                process.stdin.flush()
+        except (BrokenPipeError, OSError):
+            pass
+        finally:
+            process.stdin.close()
+            process.stdin = None
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise AcceptanceError("systemd-run pipe did not close after the service stopped")
+    return process.returncode, stdout, stderr
+
+
+def _process_state(pid: int) -> str:
+    try:
+        raw = (Path("/proc") / str(pid) / "stat").read_text(encoding="ascii")
+    except FileNotFoundError:
+        return "gone"
+    except OSError as exc:
+        return f"unreadable:{exc}"
+    tail = raw.rsplit(")", 1)[-1].strip().split()
+    if not tail:
+        return "unreadable"
+    state = tail[0]
+    return "zombie" if state == "Z" else state
+
+
+def _wait_for_result(unit: str, expected: str, timeout: float) -> dict[str, str]:
+    deadline = time.monotonic() + timeout
+    last: dict[str, str] = {}
+    while time.monotonic() < deadline:
+        last = _properties(unit)
+        if last.get("Result") == expected and last.get("ActiveState") not in ("active", "deactivating"):
+            return last
+        if last.get("LoadState") == "not-found":
+            break
+        time.sleep(0.2)
+    raise AcceptanceError(
+        f"Unit did not reach Result={expected!r} and a stopped state; last properties={last!r}"
+    )
+
+
+def _cleanup_unit(unit: str, original_cgroup: str | None) -> tuple[bool, str | None]:
+    try:
+        current = _properties(unit)
+        if current.get("LoadState") == "not-found":
+            ACTIVE_UNITS.discard(unit)
+            return True, None
+        if current.get("ActiveState") not in ("inactive", "failed"):
+            stopped = _run([str(SYSTEMCTL), "stop", unit], privileged=True, timeout=10, check=False)
+            if stopped.returncode != 0:
+                return False, stopped.stderr.decode("utf-8", errors="replace")[:1000]
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            current = _properties(unit)
+            if current.get("LoadState") == "not-found" or current.get("ActiveState") in ("inactive", "failed"):
+                break
+            time.sleep(0.2)
+        if current.get("LoadState") != "not-found":
+            cgroup = original_cgroup or current.get("ControlGroup")
+            if not _cgroup_empty(cgroup):
+                return False, f"Service cgroup is not verified empty: {cgroup!r}"
+            clean = _run(
+                [str(SYSTEMCTL), "clean", "--what=runtime", unit],
+                privileged=True, timeout=8, check=False,
+            )
+            if clean.returncode != 0:
+                return False, clean.stderr.decode("utf-8", errors="replace")[:1000]
+            reset = _run(
+                [str(SYSTEMCTL), "reset-failed", unit],
+                privileged=True, timeout=5, check=False,
+            )
+            if reset.returncode not in (0, 1):
+                return False, reset.stderr.decode("utf-8", errors="replace")[:1000]
+        ACTIVE_UNITS.discard(unit)
+        return True, None
+    except AcceptanceError as exc:
+        return False, str(exc)
+
+
+def _worker_resource_code() -> str:
+    return r'''
+import errno, json, os, resource, sys
+from pathlib import Path
+
+destination = Path(sys.argv[1])
+expected_content = sys.argv[2].encode()
+checks, details = {}, {}
+def check(name, okay, detail):
+    checks[name] = bool(okay)
+    details[name] = str(detail)
+
+def unescape(value):
+    return (value.replace(r"\040", " ").replace(r"\011", "\t")
+            .replace(r"\012", "\n").replace(r"\134", "\\"))
+
+try:
+    resolved = destination.resolve(strict=True)
+    matches = []
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        fields = line.split()
+        if len(fields) >= 10 and unescape(fields[4]) == str(resolved):
+            matches.append(fields)
+    check("readonly_bind_present", bool(matches), f"{resolved}, mounts={len(matches)}")
+    if matches:
+        options = matches[-1][5].split(",")
+        check("readonly_bind_option", "ro" in options, options)
+        check("readonly_bind_content", resolved.read_bytes() == expected_content, "content matched")
+        try:
+            fd = os.open(resolved, os.O_WRONLY | os.O_CLOEXEC)
+        except OSError as exc:
+            check("readonly_bind_write_denied",
+                  exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM), repr(exc))
+        else:
+            os.close(fd)
+            check("readonly_bind_write_denied", False, "write open unexpectedly succeeded")
+except Exception as exc:
+    check("readonly_bind_present", False, f"{type(exc).__name__}: {exc}")
+
+try:
+    cgroup_mount = None
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        fields = line.split()
+        if len(fields) > 6 and fields[4] == "/sys/fs/cgroup" and "-" in fields:
+            separator = fields.index("-")
+            if fields[separator + 1] == "cgroup2":
+                cgroup_mount = fields[5].split(",")
+            break
+    check("cgroup_v2_read_only", cgroup_mount is not None and "ro" in cgroup_mount, cgroup_mount)
+    rows = [line.split("::", 1)[1] for line in Path("/proc/self/cgroup").read_text().splitlines()
+            if line.startswith("0::")]
+    check("cgroup_namespace_isolated", rows == ["/"], rows)
+    if rows == ["/"]:
+        base = Path("/sys/fs/cgroup")
+        values = {
+            "memory": (base / "memory.max").read_text().strip(),
+            "swap": (base / "memory.swap.max").read_text().strip(),
+            "cpu": (base / "cpu.max").read_text().strip(),
+            "tasks": (base / "pids.max").read_text().strip(),
+        }
+        check("memory_limit", values["memory"] == "1073741824", values["memory"])
+        check("swap_limit", values["swap"] == "0", values["swap"])
+        check("cpu_limit", values["cpu"] == "60000 100000", values["cpu"])
+        check("task_limit", values["tasks"] == "32", values["tasks"])
+        blocked, unexpected = 0, []
+        for name in ("cgroup.procs", "cgroup.threads", "cgroup.subtree_control"):
+            try:
+                fd = os.open(base / name, os.O_WRONLY | os.O_CLOEXEC)
+            except OSError as exc:
+                if exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM):
+                    blocked += 1
+                else:
+                    unexpected.append(f"{name}: {exc}")
+            else:
+                os.close(fd)
+                unexpected.append(f"{name}: write open succeeded")
+        check("ancestor_controls_protected", blocked == 3 and not unexpected,
+              f"blocked={blocked}, unexpected={unexpected}")
+except Exception as exc:
+    check("cgroup_effective_limits", False, f"{type(exc).__name__}: {exc}")
+
+try:
+    status = {}
+    for line in Path("/proc/self/status").read_text().splitlines():
+        if ":" in line:
+            key, value = line.split(":", 1)
+            status[key] = value.strip()
+    capability_names = ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb")
+    zero_caps = all(int(status.get(name, "1"), 16) == 0 for name in capability_names)
+    check("non_root", os.getuid() != 0 and os.geteuid() != 0, os.geteuid())
+    check("zero_capabilities", zero_caps, {name: status.get(name) for name in capability_names})
+    check("no_new_privileges", status.get("NoNewPrivs") == "1", status.get("NoNewPrivs"))
+    check("unlimited_address_space",
+          resource.getrlimit(resource.RLIMIT_AS) == (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+          resource.getrlimit(resource.RLIMIT_AS))
+    check("core_dumps_disabled",
+          resource.getrlimit(resource.RLIMIT_CORE) == (0, 0),
+          resource.getrlimit(resource.RLIMIT_CORE))
+except Exception as exc:
+    check("process_restrictions", False, f"{type(exc).__name__}: {exc}")
+
+report = {"checks": checks, "details": details,
+          "failed_checks": sorted(name for name, okay in checks.items() if not okay)}
+report["overall"] = "PASS" if not report["failed_checks"] else "FAIL"
+print(json.dumps(report, sort_keys=True), flush=True)
+token = sys.stdin.buffer.read(1)
+sys.exit(0 if token == b"X" else 3)
+'''
+
+
+def _worker_descendant_code() -> str:
+    return r'''
+import json, os, signal, subprocess, sys, time
+child_code = "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(120)"
+child = subprocess.Popen([sys.executable, "-c", child_code])
+setsid_child = subprocess.Popen([sys.executable, "-c", child_code], start_new_session=True)
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+print(json.dumps({"ready": True, "pids": [os.getpid(), child.pid, setsid_child.pid]}), flush=True)
+while True:
+    time.sleep(1)
+'''
+
+
+def _probe_environment() -> dict[str, Any]:
+    osrelease = Path("/proc/sys/kernel/osrelease").read_text(encoding="ascii").strip()
+    kernel = _run(["/usr/bin/uname", "-r"]).stdout.decode().strip()
+    systemd = _run([str(SYSTEMCTL), "--version"]).stdout.decode("utf-8", errors="replace").splitlines()[0]
+    pid1 = Path("/proc/1/comm").read_text(encoding="ascii").strip()
+    if "microsoft" not in osrelease.lower() and "wsl" not in osrelease.lower():
+        raise AcceptanceError(f"This acceptance gate must run inside WSL 2; kernel={osrelease!r}")
+    if pid1 != "systemd":
+        raise AcceptanceError(f"PID 1 is not systemd: {pid1!r}")
+    if not SYSTEMD_RUN.is_file() or not PYTHON.is_file() or not SUDO.is_file():
+        raise AcceptanceError("Required system executables are missing under /usr/bin")
+    if not (CGROUP_ROOT / "cgroup.controllers").is_file():
+        raise AcceptanceError("The unified cgroup v2 hierarchy is unavailable")
+    _run(["/usr/bin/true"], privileged=True)
+    _run([str(SYSTEMCTL), "show-environment"], privileged=True)
+    user_manager = _run([str(SYSTEMCTL), "--user", "is-system-running"], check=False)
+    return {
+        "kernel": kernel,
+        "kernel_release": osrelease,
+        "pid1": pid1,
+        "systemd": systemd,
+        "cgroup_v2": True,
+        "noninteractive_sudo": True,
+        "user_manager_reachable": user_manager.returncode == 0,
+        "user_manager_status": user_manager.stdout.decode("utf-8", errors="replace").strip()
+                               or user_manager.stderr.decode("utf-8", errors="replace").strip(),
+    }
+
+
+def _run_resource_and_normal_exit(run_id: str, source: Path, baseline: dict) -> dict[str, Any]:
+    unit = f"kekkai-p3-03-accept-{run_id}-limits.service"
+    runtime_name = f"kekkai-p3-03-accept-{run_id}-limits"
+    destination = Path("/run") / runtime_name / "input.txt"
+    expected = "KEKKAI_P3_03_READ_ONLY_ACCEPTANCE\n"
+    process = None
+    cgroup = None
+    result: dict[str, Any] = {"name": "resource_boundary_and_normal_exit"}
+    try:
+        process = _start_service(
+            unit, _worker_resource_code(), 30,
+            runtime_name=runtime_name, bind_source=source, bind_destination=destination,
+        )
+        worker = _read_json_line(process, 8)
+        if worker.get("overall") != "PASS":
+            raise AcceptanceError(f"Worker boundary checks failed: {worker!r}")
+        properties = _properties(unit)
+        cgroup = properties.get("ControlGroup")
+        issues = _manager_issues(properties, 30)
+        if issues:
+            raise AcceptanceError("System-manager policy mismatch: " + "; ".join(issues))
+        if process.stdin is None:
+            raise AcceptanceError("Normal-exit authorization pipe is unavailable")
+        return_code, _stdout, stderr = _finish_pipe(process, b"X")
+        if return_code != 0:
+            raise AcceptanceError(f"Harmless worker did not exit normally: {return_code}; {stderr[-1000:]!r}")
+        final = _properties(unit)
+        if final.get("Result") != "success" or final.get("SubState") != "exited":
+            raise AcceptanceError(f"Normal service exit was not recorded: {final!r}")
+        result.update({"status": "PASS", "worker_checks": worker["checks"],
+                       "manager_policy": properties, "normal_exit_result": final.get("Result")})
+    finally:
+        okay, detail = _cleanup_unit(unit, cgroup)
+        result["cleanup"] = "PASS" if okay else "FAIL"
+        if detail:
+            result["cleanup_detail"] = detail
+        result["parent_cgroups_unchanged"] = _snapshot_parent_cgroups() == baseline
+        if not result["parent_cgroups_unchanged"]:
+            result["status"] = "FAIL"
+            result["parent_cgroup_after"] = _snapshot_parent_cgroups()
+        if not okay:
+            result["status"] = "FAIL"
+    return result
+
+
+def _run_descendant_stop(run_id: str, runtime_seconds: int, *, timeout_mode: bool) -> dict[str, Any]:
+    suffix = "timeout" if timeout_mode else "interrupt-stop"
+    unit = f"kekkai-p3-03-accept-{run_id}-{suffix}.service"
+    process = None
+    cgroup = None
+    pids: list[int] = []
+    result: dict[str, Any] = {"name": suffix}
+    try:
+        process = _start_service(unit, _worker_descendant_code(), runtime_seconds)
+        ready = _read_json_line(process, 8)
+        if ready.get("ready") is not True:
+            raise AcceptanceError(f"Descendant worker did not become ready: {ready!r}")
+        pids = [int(pid) for pid in ready.get("pids", [])]
+        if len(pids) != 3 or any(pid <= 1 for pid in pids):
+            raise AcceptanceError(f"Unexpected descendant PID report: {ready!r}")
+        initial = _properties(unit)
+        cgroup = initial.get("ControlGroup")
+        issues = _manager_issues(initial, runtime_seconds)
+        if issues:
+            raise AcceptanceError("System-manager policy mismatch: " + "; ".join(issues))
+        if timeout_mode:
+            final = _wait_for_result(unit, "timeout", 15)
+        else:
+            stopped = _run([str(SYSTEMCTL), "stop", unit], privileged=True, timeout=10, check=False)
+            if stopped.returncode != 0:
+                raise AcceptanceError("systemctl stop failed: " + stopped.stderr.decode("utf-8", errors="replace")[-1000:])
+            final = _properties(unit)
+            if final.get("ActiveState") not in ("inactive", "failed"):
+                raise AcceptanceError(f"Explicit stop did not finish: {final!r}")
+        states = {str(pid): _process_state(pid) for pid in pids}
+        live = {pid: state for pid, state in states.items() if state not in ("gone", "zombie")}
+        if live:
+            raise AcceptanceError(f"Processes survived service stop: {live!r}")
+        if not _cgroup_empty(cgroup):
+            raise AcceptanceError(f"Service cgroup did not reach populated=0: {cgroup!r}")
+        _finish_pipe(process, None, timeout=8)
+        result.update({
+            "status": "PASS",
+            "result": final.get("Result"),
+            "process_states": states,
+            "cgroup_populated": "0 or cgroup removed",
+            "kill_mode": initial.get("KillMode"),
+            "timeout_stop": initial.get("TimeoutStopUSec"),
+        })
+    finally:
+        okay, detail = _cleanup_unit(unit, cgroup)
+        result["cleanup"] = "PASS" if okay else "FAIL"
+        if detail:
+            result["cleanup_detail"] = detail
+        if not okay:
+            result["status"] = "FAIL"
+    return result
+
+
+def main() -> int:
+    signal.signal(signal.SIGINT, _signal_handler)
+    signal.signal(signal.SIGTERM, _signal_handler)
+    report: dict[str, Any] = {
+        "schema_version": 1,
+        "scope": "harmless WSL/systemd boundary tests only; no imported testcase is opened or executed",
+        "collector_signal_handling": "not exercised by this manager-boundary script",
+        "tests": [],
+    }
+    source_path: Path | None = None
+    try:
+        environment = _probe_environment()
+        report["environment"] = environment
+        baseline = _snapshot_parent_cgroups()
+        descriptor, raw_path = tempfile.mkstemp(prefix="kekkai-p3-03-readonly-", suffix=".txt", dir="/var/tmp")
+        source_path = Path(raw_path)
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(b"KEKKAI_P3_03_READ_ONLY_ACCEPTANCE\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(source_path, 0o644)
+        run_id = uuid.uuid4().hex[:12]
+
+        report["tests"].append(_run_resource_and_normal_exit(run_id, source_path, baseline))
+        report["tests"].append(_run_descendant_stop(run_id, 4, timeout_mode=False))
+        report["tests"].append(_run_descendant_stop(run_id, 4, timeout_mode=True))
+
+        report["parent_cgroups_unchanged_final"] = _snapshot_parent_cgroups() == baseline
+        report["collector_signal_handling"] = (
+            "not exercised; a real collector interruption requires a registered harmless observation"
+        )
+        failures = [
+            item for item in report["tests"]
+            if item.get("status") != "PASS" or item.get("cleanup") != "PASS"
+            or item.get("parent_cgroups_unchanged") is False
+        ]
+        if not report["parent_cgroups_unchanged_final"]:
+            failures.append({"name": "parent_cgroup_snapshot", "status": "FAIL"})
+        report["overall"] = "PASS" if not failures else "FAIL"
+        report["failed_tests"] = [item.get("name", "unknown") for item in failures]
+    except KeyboardInterrupt as exc:
+        report["overall"] = "INTERRUPTED"
+        report["detail"] = str(exc)
+    except Exception as exc:
+        report["overall"] = "BLOCKED"
+        report["detail"] = f"{type(exc).__name__}: {exc}"
+    finally:
+        if source_path is not None:
+            try:
+                source_path.unlink()
+                report["temporary_source_removed"] = True
+            except OSError as exc:
+                report["temporary_source_removed"] = False
+                report["temporary_source_cleanup_error"] = str(exc)
+        for unit in list(ACTIVE_UNITS):
+            cleanup_ok, cleanup_detail = _cleanup_unit(unit, None)
+            if not cleanup_ok:
+                report.setdefault("cleanup_failures", []).append({
+                    "unit": unit, "detail": cleanup_detail,
+                })
+                report["overall"] = "FAIL"
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return 0 if report.get("overall") == "PASS" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
