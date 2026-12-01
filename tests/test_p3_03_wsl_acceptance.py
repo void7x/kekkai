@@ -135,8 +135,9 @@ class WslAcceptanceHelperTests(unittest.TestCase):
             "MainPID": "0",
             "ControlPID": "0",
         }
+        successful = SimpleNamespace(returncode=0, stderr=b"")
         with patch("scripts.accept_p3_03_wsl._properties", return_value=properties), \
-             patch("scripts.accept_p3_03_wsl._run") as run:
+             patch("scripts.accept_p3_03_wsl._run", return_value=successful) as run:
             okay, detail = _cleanup_unit("kekkai-test.service", "")
         self.assertTrue(okay, detail)
         commands = [call.args[0] for call in run.call_args_list]
