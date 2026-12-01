@@ -221,6 +221,7 @@ def _start_service(
     runtime_name: str | None = None,
     bind_source: Path | None = None,
     bind_destination: Path | None = None,
+    worker_args: tuple[str, ...] = (),
 ) -> subprocess.Popen[bytes]:
     argv = [
         str(SYSTEMD_RUN), "--system", "--quiet", "--pipe",
@@ -246,20 +247,20 @@ def _start_service(
         "TimeoutStopSec=1s",
         "SendSIGKILL=yes",
         "LimitCORE=0",
+        "RuntimeDirectoryPreserve=yes",
         "RemainAfterExit=yes",
     ]
     if runtime_name:
         properties.extend((
             f"RuntimeDirectory={runtime_name}",
             "RuntimeDirectoryMode=0700",
-            "RuntimeDirectoryPreserve=yes",
         ))
     if bind_source is not None and bind_destination is not None:
         properties.append(f"BindReadOnlyPaths={bind_source}:{bind_destination}")
     if runtime_name:
         properties.append(f"WorkingDirectory=/run/{runtime_name}")
     argv.extend("--property=" + value for value in properties)
-    argv.extend((str(PYTHON), "-c", worker_code))
+    argv.extend((str(PYTHON), "-c", worker_code, *worker_args))
     try:
         process = subprocess.Popen(
             [str(SUDO), "-n", *argv],
@@ -325,11 +326,15 @@ def _wait_for_result(unit: str, expected: str, timeout: float) -> dict[str, str]
     )
 
 
-def _cleanup_unit(unit: str, original_cgroup: str | None) -> tuple[bool, str | None]:
+def _cleanup_unit(
+    unit: str, original_cgroup: str | None, runtime_name: str | None = None,
+) -> tuple[bool, str | None]:
     try:
         current = _properties(unit)
         if current.get("LoadState") == "not-found":
             ACTIVE_UNITS.discard(unit)
+            if runtime_name and os.path.lexists(f"/run/{runtime_name}"):
+                return False, f"Unit is gone but its preserved RuntimeDirectory remains: /run/{runtime_name}"
             return True, None
         if current.get("ActiveState") not in ("inactive", "failed"):
             stopped = _run([str(SYSTEMCTL), "stop", unit], privileged=True, timeout=10, check=False)
@@ -357,6 +362,8 @@ def _cleanup_unit(unit: str, original_cgroup: str | None) -> tuple[bool, str | N
             )
             if reset.returncode not in (0, 1):
                 return False, reset.stderr.decode("utf-8", errors="replace")[:1000]
+        if runtime_name and os.path.lexists(f"/run/{runtime_name}"):
+            return False, f"systemd clean left the RuntimeDirectory in place: /run/{runtime_name}"
         ACTIVE_UNITS.discard(unit)
         return True, None
     except AcceptanceError as exc:
@@ -525,15 +532,16 @@ def _run_resource_and_normal_exit(run_id: str, source: Path, baseline: dict) -> 
     result: dict[str, Any] = {"name": "resource_boundary_and_normal_exit"}
     try:
         process = _start_service(
-            unit, _worker_resource_code(), 30,
+            unit, _worker_resource_code(), 5,
             runtime_name=runtime_name, bind_source=source, bind_destination=destination,
+            worker_args=(str(destination), "KEKKAI_P3_03_READ_ONLY_ACCEPTANCE\\n"),
         )
         worker = _read_json_line(process, 8)
         if worker.get("overall") != "PASS":
             raise AcceptanceError(f"Worker boundary checks failed: {worker!r}")
         properties = _properties(unit)
         cgroup = properties.get("ControlGroup")
-        issues = _manager_issues(properties, 30)
+        issues = _manager_issues(properties, 5)
         if issues:
             raise AcceptanceError("System-manager policy mismatch: " + "; ".join(issues))
         if process.stdin is None:
@@ -547,7 +555,7 @@ def _run_resource_and_normal_exit(run_id: str, source: Path, baseline: dict) -> 
         result.update({"status": "PASS", "worker_checks": worker["checks"],
                        "manager_policy": properties, "normal_exit_result": final.get("Result")})
     finally:
-        okay, detail = _cleanup_unit(unit, cgroup)
+        okay, detail = _cleanup_unit(unit, cgroup, runtime_name)
         result["cleanup"] = "PASS" if okay else "FAIL"
         if detail:
             result["cleanup_detail"] = detail
@@ -638,8 +646,8 @@ def main() -> int:
         run_id = uuid.uuid4().hex[:12]
 
         report["tests"].append(_run_resource_and_normal_exit(run_id, source_path, baseline))
-        report["tests"].append(_run_descendant_stop(run_id, 4, timeout_mode=False))
-        report["tests"].append(_run_descendant_stop(run_id, 4, timeout_mode=True))
+        report["tests"].append(_run_descendant_stop(run_id, 5, timeout_mode=False))
+        report["tests"].append(_run_descendant_stop(run_id, 5, timeout_mode=True))
 
         report["parent_cgroups_unchanged_final"] = _snapshot_parent_cgroups() == baseline
         report["collector_signal_handling"] = (
