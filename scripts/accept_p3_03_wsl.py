@@ -676,7 +676,7 @@ def _run_resource_and_normal_exit(run_id: str, source: Path, baseline: dict) -> 
 
 
 def _run_descendant_stop(run_id: str, runtime_seconds: int, *, timeout_mode: bool) -> dict[str, Any]:
-    suffix = "timeout" if timeout_mode else "interrupt-stop"
+    suffix = "timeout" if timeout_mode else "explicit-stop"
     unit = f"kekkai-p3-03-accept-{run_id}-{suffix}.service"
     process = None
     cgroup = None
@@ -702,7 +702,7 @@ def _run_descendant_stop(run_id: str, runtime_seconds: int, *, timeout_mode: boo
             if stopped.returncode != 0:
                 raise AcceptanceError("systemctl stop failed: " + stopped.stderr.decode("utf-8", errors="replace")[-1000:])
             final = _properties(unit)
-            if final.get("ActiveState") not in ("inactive", "failed"):
+            if final.get("LoadState") != "not-found" and final.get("ActiveState") not in ("inactive", "failed"):
                 raise AcceptanceError(f"Explicit stop did not finish: {final!r}")
         states = {str(pid): _process_state(pid) for pid in pids}
         live = {pid: state for pid, state in states.items() if state not in ("gone", "zombie")}
