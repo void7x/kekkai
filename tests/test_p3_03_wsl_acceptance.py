@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from scripts.accept_p3_03_wsl import (
     _cgroup_empty,
+    _cleanup_unit,
     _decode_host_text,
     _manager_issues,
     _process_state,
@@ -124,6 +125,52 @@ class WslAcceptanceHelperTests(unittest.TestCase):
                 (path / "cgroup.events").unlink()
                 path.rmdir()
                 self.assertTrue(_cgroup_empty(cgroup))
+
+
+    def test_cleanup_accepts_removed_cgroup_for_stopped_unit_without_runtime_dir(self):
+        properties = {
+            "LoadState": "loaded",
+            "ActiveState": "failed",
+            "ControlGroup": "",
+            "MainPID": "0",
+            "ControlPID": "0",
+        }
+        with patch("scripts.accept_p3_03_wsl._properties", return_value=properties), \
+             patch("scripts.accept_p3_03_wsl._run") as run:
+            okay, detail = _cleanup_unit("kekkai-test.service", "")
+        self.assertTrue(okay, detail)
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertFalse(any("clean" in command for command in commands))
+        self.assertTrue(any("reset-failed" in command for command in commands))
+
+    def test_cleanup_does_not_accept_missing_cgroup_while_process_may_remain(self):
+        properties = {
+            "LoadState": "loaded",
+            "ActiveState": "failed",
+            "ControlGroup": "",
+            "MainPID": "1234",
+            "ControlPID": "0",
+        }
+        with patch("scripts.accept_p3_03_wsl._properties", return_value=properties):
+            okay, detail = _cleanup_unit("kekkai-test.service", "")
+        self.assertFalse(okay)
+        self.assertIn("not confirmed stopped", detail)
+
+    def test_cleanup_runs_runtime_clean_only_for_runtime_directory_units(self):
+        properties = {
+            "LoadState": "loaded",
+            "ActiveState": "failed",
+            "ControlGroup": "",
+            "MainPID": "0",
+            "ControlPID": "0",
+        }
+        successful = SimpleNamespace(returncode=0, stderr=b"")
+        with patch("scripts.accept_p3_03_wsl._properties", return_value=properties), \
+             patch("scripts.accept_p3_03_wsl._run", return_value=successful) as run:
+            okay, detail = _cleanup_unit("kekkai-test.service", "", runtime_name="kekkai-p3-03-accept-012345abcdef-limits")
+        self.assertTrue(okay, detail)
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertTrue(any("clean" in command for command in commands))
 
     def test_process_state_reports_missing_and_invalid_pid(self):
         self.assertEqual(_process_state(999999999), "gone")
