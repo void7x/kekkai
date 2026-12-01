@@ -482,6 +482,8 @@ class SanitizerClassificationTests(unittest.TestCase):
         # systemd 259 may deprecate/ignore CPUAccounting on unified cgroup v2.
         # Effective CPU enforcement is verified from CPUQuota* manager properties
         # and independently from cpu.max inside the DynamicUser guard.
+        properties["CPUAccounting"] = "yes"
+        self.assertEqual(_verify_systemd_properties(properties), {"passed": True, "issues": []})
         properties.pop("CPUAccounting", None)
         self.assertEqual(_verify_systemd_properties(properties), {"passed": True, "issues": []})
         properties["CPUQuotaPerSecUSec"] = "infinity"
