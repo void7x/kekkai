@@ -334,6 +334,8 @@ def _cleanup_unit(
     try:
         current = _properties(unit)
         if current.get("LoadState") == "not-found":
+            if original_cgroup and not _cgroup_empty(original_cgroup):
+                return False, f"Unit is gone but its recorded cgroup is not empty: {original_cgroup}"
             ACTIVE_UNITS.discard(unit)
             if runtime_name and os.path.lexists(f"/run/{runtime_name}"):
                 return False, f"Unit is gone but its preserved RuntimeDirectory remains: /run/{runtime_name}"
@@ -523,6 +525,26 @@ def _probe_environment() -> dict[str, Any]:
     _run(["/usr/bin/true"], privileged=True)
     _run([str(SYSTEMCTL), "show-environment"], privileged=True)
     user_manager = _run([str(SYSTEMCTL), "--user", "is-system-running"], check=False)
+    user_status = (user_manager.stdout.decode("utf-8", errors="replace").strip()
+                   or user_manager.stderr.decode("utf-8", errors="replace").strip())
+    user_manager_reachable = bool(user_status) and "offline" not in user_status.lower() \
+                             and "failed to connect" not in user_status.lower()
+    wsl_version = None
+    wsl_version_error = None
+    wsl_executable = shutil.which("wsl.exe")
+    if wsl_executable:
+        try:
+            version_result = subprocess.run(
+                [wsl_executable, "--version"], stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                timeout=5, check=False, shell=False, close_fds=True,
+            )
+            if version_result.returncode == 0:
+                wsl_version = version_result.stdout.decode("utf-8", errors="replace")[:2000]
+            else:
+                wsl_version_error = version_result.stdout.decode("utf-8", errors="replace")[:500]
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            wsl_version_error = str(exc)[:500]
     return {
         "kernel": kernel,
         "kernel_release": osrelease,
@@ -530,12 +552,12 @@ def _probe_environment() -> dict[str, Any]:
         "systemd": systemd,
         "cgroup_v2": True,
         "noninteractive_sudo": True,
-        "user_manager_reachable": user_manager.returncode == 0,
-        "user_manager_status": user_manager.stdout.decode("utf-8", errors="replace").strip()
-                               or user_manager.stderr.decode("utf-8", errors="replace").strip(),
+        "user_manager_reachable": user_manager_reachable,
+        "user_manager_status": user_status,
+        "wsl_version": wsl_version,
+        "wsl_version_error": wsl_version_error,
         "wsl_conf": Path("/etc/wsl.conf").read_text(encoding="utf-8").strip()
                     if Path("/etc/wsl.conf").is_file() else "not present",
-        "wsl_executable": shutil.which("wsl.exe"),
     }
 
 
