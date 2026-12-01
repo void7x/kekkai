@@ -50,6 +50,15 @@ def _signal_handler(signum: int, _frame: Any) -> None:
     raise KeyboardInterrupt(f"received signal {signum}")
 
 
+def _decode_host_text(raw: bytes) -> str:
+    """Decode text emitted by Windows interop, including UTF-16LE stdout."""
+    if raw.startswith((b"\\xff\\xfe", b"\\xfe\\xff")):
+        return raw.decode("utf-16", errors="replace").strip("\\x00\\r\\n ")
+    if b"\\x00" in raw[:128]:
+        return raw.decode("utf-16-le", errors="replace").strip("\\x00\\r\\n ")
+    return raw.decode("utf-8", errors="replace").strip()
+
+
 def _run(
     argv: list[str],
     *,
@@ -279,6 +288,45 @@ def _start_service(
         raise AcceptanceError(f"Cannot start systemd-run: {exc}") from exc
     ACTIVE_UNITS.add(unit)
     return process
+
+
+def _send_token_and_close_stdin(process: Any, token: bytes) -> None:
+    """Send the worker's one-byte authorization, then close systemd-run stdin."""
+    stream = process.stdin
+    if stream is None:
+        raise AcceptanceError("Service authorization pipe is unavailable")
+    try:
+        stream.write(token)
+        stream.flush()
+    finally:
+        stream.close()
+        process.stdin = None
+
+
+def _wait_for_normal_exit(unit: str, timeout: float = 8) -> dict[str, str]:
+    """Wait for a RemainAfterExit service to finish its worker while still loaded."""
+    deadline = time.monotonic() + timeout
+    last: dict[str, str] = {}
+    while time.monotonic() < deadline:
+        last = _properties(unit)
+        if last.get("LoadState") == "not-found":
+            raise AcceptanceError("Transient unit unloaded before normal exit could be verified")
+        if last.get("Result") == "success" and last.get("SubState") == "exited":
+            return last
+        if last.get("ActiveState") in ("failed", "inactive"):
+            raise AcceptanceError(f"Service stopped without a successful normal exit: {last!r}")
+        time.sleep(0.1)
+    raise AcceptanceError(f"Harmless worker did not reach successful exited state: {last!r}")
+
+
+def _stop_loaded_unit(unit: str) -> None:
+    """Stop the RemainAfterExit unit so systemd-run --pipe can close its descriptors."""
+    stopped = _run([str(SYSTEMCTL), "stop", unit], privileged=True, timeout=10, check=False)
+    if stopped.returncode != 0:
+        current = _properties(unit)
+        if current.get("LoadState") != "not-found":
+            detail = stopped.stderr.decode("utf-8", errors="replace")[-1000:]
+            raise AcceptanceError(f"systemctl stop failed for {unit}: {detail}")
 
 
 def _finish_pipe(process: subprocess.Popen[bytes], token: bytes | None, timeout: float = 8) -> tuple[int, bytes, bytes]:
@@ -606,9 +654,9 @@ def _probe_environment() -> dict[str, Any]:
                 timeout=5, check=False, shell=False, close_fds=True,
             )
             if version_result.returncode == 0:
-                wsl_version = version_result.stdout.decode("utf-8", errors="replace")[:2000]
+                wsl_version = _decode_host_text(version_result.stdout)[:2000]
             else:
-                wsl_version_error = version_result.stdout.decode("utf-8", errors="replace")[:500]
+                wsl_version_error = _decode_host_text(version_result.stdout)[:500]
         except (OSError, subprocess.TimeoutExpired) as exc:
             wsl_version_error = str(exc)[:500]
     return {
@@ -649,12 +697,14 @@ def _run_resource_and_normal_exit(run_id: str, source: Path, baseline: dict) -> 
         issues = _manager_issues(properties, 5)
         if issues:
             raise AcceptanceError("System-manager policy mismatch: " + "; ".join(issues))
-        if process.stdin is None:
-            raise AcceptanceError("Normal-exit authorization pipe is unavailable")
-        return_code, _stdout, stderr = _finish_pipe(process, b"X")
+        _send_token_and_close_stdin(process, b"X")
+        final = _wait_for_normal_exit(unit, timeout=8)
+        # RemainAfterExit=yes deliberately keeps the unit loaded after its worker
+        # exits. Stop that exact unit before waiting for systemd-run --pipe to close.
+        _stop_loaded_unit(unit)
+        return_code, _stdout, stderr = _finish_pipe(process, None)
         if return_code != 0:
             raise AcceptanceError(f"Harmless worker did not exit normally: {return_code}; {stderr[-1000:]!r}")
-        final = _properties(unit)
         if final.get("Result") != "success" or final.get("SubState") != "exited":
             raise AcceptanceError(f"Normal service exit was not recorded: {final!r}")
         result.update({"status": "PASS", "worker_checks": worker["checks"],
@@ -697,10 +747,10 @@ def _run_descendant_stop(run_id: str, runtime_seconds: int, *, timeout_mode: boo
             raise AcceptanceError("System-manager policy mismatch: " + "; ".join(issues))
         if timeout_mode:
             final = _wait_for_result(unit, "timeout", 15)
+            if final.get("LoadState") != "not-found":
+                _stop_loaded_unit(unit)
         else:
-            stopped = _run([str(SYSTEMCTL), "stop", unit], privileged=True, timeout=10, check=False)
-            if stopped.returncode != 0:
-                raise AcceptanceError("systemctl stop failed: " + stopped.stderr.decode("utf-8", errors="replace")[-1000:])
+            _stop_loaded_unit(unit)
             final = _properties(unit)
             if final.get("LoadState") != "not-found" and final.get("ActiveState") not in ("inactive", "failed"):
                 raise AcceptanceError(f"Explicit stop did not finish: {final!r}")
