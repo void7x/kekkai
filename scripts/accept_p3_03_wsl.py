@@ -11,6 +11,7 @@ import json
 import os
 import re
 import resource
+import shutil
 import selectors
 import signal
 import subprocess
@@ -28,6 +29,7 @@ PYTHON = Path("/usr/bin/python3")
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 BASE_PROPERTIES = (
     "LoadState", "ActiveState", "SubState", "Result", "MainPID", "ControlGroup",
+    "MemoryCurrent", "MemoryPeak", "MemorySwapCurrent", "CPUUsageNSec", "TasksCurrent",
     "Type", "DynamicUser", "NoNewPrivileges", "CapabilityBoundingSet", "Delegate",
     "ProtectControlGroups", "ProtectSystem", "ProtectHome", "PrivateTmp",
     "MemoryAccounting", "MemoryMax", "MemorySwapMax", "CPUQuotaPerSecUSec",
@@ -378,6 +380,7 @@ from pathlib import Path
 destination = Path(sys.argv[1])
 expected_content = sys.argv[2].encode()
 checks, details = {}, {}
+cgroup_readings = {}
 def check(name, okay, detail):
     checks[name] = bool(okay)
     details[name] = str(detail)
@@ -430,6 +433,15 @@ try:
             "cpu": (base / "cpu.max").read_text().strip(),
             "tasks": (base / "pids.max").read_text().strip(),
         }
+        for name in ("memory.current", "memory.peak", "memory.events", "memory.events.local",
+                     "memory.swap.current", "cpu.stat", "pids.current", "pids.events"):
+            try:
+                cgroup_readings[name] = (base / name).read_text().strip()
+            except OSError as exc:
+                cgroup_readings[name] = f"unavailable: {exc}"
+        check("memory_events_available", "memory.events" in cgroup_readings
+              and not cgroup_readings["memory.events"].startswith("unavailable:"),
+              cgroup_readings.get("memory.events"))
         check("memory_limit", values["memory"] == "1073741824", values["memory"])
         check("swap_limit", values["swap"] == "0", values["swap"])
         check("cpu_limit", values["cpu"] == "60000 100000", values["cpu"])
@@ -471,7 +483,7 @@ try:
 except Exception as exc:
     check("process_restrictions", False, f"{type(exc).__name__}: {exc}")
 
-report = {"checks": checks, "details": details,
+report = {"checks": checks, "details": details, "cgroup_readings": cgroup_readings,
           "failed_checks": sorted(name for name, okay in checks.items() if not okay)}
 report["overall"] = "PASS" if not report["failed_checks"] else "FAIL"
 print(json.dumps(report, sort_keys=True), flush=True)
@@ -498,6 +510,8 @@ def _probe_environment() -> dict[str, Any]:
     kernel = _run(["/usr/bin/uname", "-r"]).stdout.decode().strip()
     systemd = _run([str(SYSTEMCTL), "--version"]).stdout.decode("utf-8", errors="replace").splitlines()[0]
     pid1 = Path("/proc/1/comm").read_text(encoding="ascii").strip()
+    if os.geteuid() == 0:
+        raise AcceptanceError("Run this acceptance script as the normal WSL user, never as root")
     if "microsoft" not in osrelease.lower() and "wsl" not in osrelease.lower():
         raise AcceptanceError(f"This acceptance gate must run inside WSL 2; kernel={osrelease!r}")
     if pid1 != "systemd":
@@ -519,6 +533,9 @@ def _probe_environment() -> dict[str, Any]:
         "user_manager_reachable": user_manager.returncode == 0,
         "user_manager_status": user_manager.stdout.decode("utf-8", errors="replace").strip()
                                or user_manager.stderr.decode("utf-8", errors="replace").strip(),
+        "wsl_conf": Path("/etc/wsl.conf").read_text(encoding="utf-8").strip()
+                    if Path("/etc/wsl.conf").is_file() else "not present",
+        "wsl_executable": shutil.which("wsl.exe"),
     }
 
 
@@ -553,7 +570,9 @@ def _run_resource_and_normal_exit(run_id: str, source: Path, baseline: dict) -> 
         if final.get("Result") != "success" or final.get("SubState") != "exited":
             raise AcceptanceError(f"Normal service exit was not recorded: {final!r}")
         result.update({"status": "PASS", "worker_checks": worker["checks"],
-                       "manager_policy": properties, "normal_exit_result": final.get("Result")})
+                       "cgroup_readings": worker.get("cgroup_readings", {}),
+                       "manager_policy_and_counters": properties,
+                       "normal_exit_result": final.get("Result")})
     finally:
         okay, detail = _cleanup_unit(unit, cgroup, runtime_name)
         result["cleanup"] = "PASS" if okay else "FAIL"
