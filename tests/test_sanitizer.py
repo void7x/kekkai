@@ -465,7 +465,6 @@ class SanitizerClassificationTests(unittest.TestCase):
             "ProtectHome": "yes",
             "PrivateTmp": "yes",
             "MemoryAccounting": "yes",
-            "CPUAccounting": "yes",
             "MemoryMax": "1073741824",
             "MemorySwapMax": "0",
             "CPUQuotaPerSecUSec": "600ms",
@@ -480,6 +479,14 @@ class SanitizerClassificationTests(unittest.TestCase):
             "TimeoutStopUSec": "1s",
         }
         self.assertEqual(_verify_systemd_properties(properties), {"passed": True, "issues": []})
+        # systemd 259 may deprecate/ignore CPUAccounting on unified cgroup v2.
+        # Effective CPU enforcement is verified from CPUQuota* manager properties
+        # and independently from cpu.max inside the DynamicUser guard.
+        properties.pop("CPUAccounting", None)
+        self.assertEqual(_verify_systemd_properties(properties), {"passed": True, "issues": []})
+        properties["CPUQuotaPerSecUSec"] = "infinity"
+        self.assertFalse(_verify_systemd_properties(properties)["passed"])
+        properties["CPUQuotaPerSecUSec"] = "600ms"
         properties["MemoryMax"] = "infinity"
         self.assertFalse(_verify_systemd_properties(properties)["passed"])
 
