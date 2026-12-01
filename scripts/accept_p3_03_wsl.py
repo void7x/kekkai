@@ -534,7 +534,7 @@ def _run_resource_and_normal_exit(run_id: str, source: Path, baseline: dict) -> 
         process = _start_service(
             unit, _worker_resource_code(), 5,
             runtime_name=runtime_name, bind_source=source, bind_destination=destination,
-            worker_args=(str(destination), "KEKKAI_P3_03_READ_ONLY_ACCEPTANCE\\n"),
+            worker_args=(str(destination), expected),
         )
         worker = _read_json_line(process, 8)
         if worker.get("overall") != "PASS":
