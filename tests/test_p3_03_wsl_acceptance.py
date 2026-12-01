@@ -60,10 +60,17 @@ class WslAcceptanceHelperTests(unittest.TestCase):
         self.assertNotIn("\x00", decoded)
 
     def test_normal_exit_authorization_closes_systemd_run_stdin(self):
-        stream = io.BytesIO()
+        class TrackingStream(io.BytesIO):
+            written_before_close = None
+
+            def close(self):
+                self.written_before_close = self.getvalue()
+                super().close()
+
+        stream = TrackingStream()
         process = SimpleNamespace(stdin=stream)
         _send_token_and_close_stdin(process, b"X")
-        self.assertEqual(stream.getvalue(), b"X")
+        self.assertEqual(stream.written_before_close, b"X")
         self.assertTrue(stream.closed)
         self.assertIsNone(process.stdin)
 
