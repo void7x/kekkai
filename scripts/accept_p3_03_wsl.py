@@ -711,6 +711,9 @@ def _run_resource_and_normal_exit(run_id: str, source: Path, baseline: dict) -> 
                        "cgroup_readings": worker.get("cgroup_readings", {}),
                        "manager_policy_and_counters": properties,
                        "normal_exit_result": final.get("Result")})
+    except Exception as exc:
+        result["status"] = "FAIL"
+        result["detail"] = f"{type(exc).__name__}: {exc}"[:2000]
     finally:
         okay, detail = _cleanup_unit(unit, cgroup, runtime_name)
         result["cleanup"] = "PASS" if okay else "FAIL"
@@ -769,6 +772,9 @@ def _run_descendant_stop(run_id: str, runtime_seconds: int, *, timeout_mode: boo
             "kill_mode": initial.get("KillMode"),
             "timeout_stop": initial.get("TimeoutStopUSec"),
         })
+    except Exception as exc:
+        result["status"] = "FAIL"
+        result["detail"] = f"{type(exc).__name__}: {exc}"[:2000]
     finally:
         okay, detail = _cleanup_unit(unit, cgroup)
         result["cleanup"] = "PASS" if okay else "FAIL"
@@ -802,9 +808,18 @@ def main() -> int:
         os.chmod(source_path, 0o644)
         run_id = uuid.uuid4().hex[:12]
 
-        report["tests"].append(_run_resource_and_normal_exit(run_id, source_path, baseline))
-        report["tests"].append(_run_descendant_stop(run_id, 5, timeout_mode=False))
-        report["tests"].append(_run_descendant_stop(run_id, 5, timeout_mode=True))
+        for probe in (
+            lambda: _run_resource_and_normal_exit(run_id, source_path, baseline),
+            lambda: _run_descendant_stop(run_id, 5, timeout_mode=False),
+            lambda: _run_descendant_stop(run_id, 5, timeout_mode=True),
+        ):
+            item = probe()
+            report["tests"].append(item)
+            if item.get("status") != "PASS" or item.get("cleanup") != "PASS":
+                raise AcceptanceError(
+                    "WSL acceptance probe failed: "
+                    + json.dumps(item, sort_keys=True)[:3000]
+                )
 
         report["parent_cgroups_unchanged_final"] = _snapshot_parent_cgroups() == baseline
         report["collector_signal_handling"] = (
