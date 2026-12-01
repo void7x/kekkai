@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import io
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from scripts.accept_p3_03_wsl import (
     _cgroup_empty,
+    _decode_host_text,
     _manager_issues,
     _process_state,
     _remove_preserved_runtime,
+    _send_token_and_close_stdin,
     _usec,
     _worker_descendant_code,
 )
@@ -48,6 +52,21 @@ def _valid_properties() -> dict[str, str]:
 
 
 class WslAcceptanceHelperTests(unittest.TestCase):
+    def test_windows_wsl_version_utf16le_output_is_decoded(self):
+        raw = "WSL version: 2.7.12.0\\r\\nKernel version: 6.18.33.2\\r\\n".encode("utf-16-le")
+        decoded = _decode_host_text(raw)
+        self.assertIn("WSL version: 2.7.12.0", decoded)
+        self.assertIn("Kernel version: 6.18.33.2", decoded)
+        self.assertNotIn("\\x00", decoded)
+
+    def test_normal_exit_authorization_closes_systemd_run_stdin(self):
+        stream = io.BytesIO()
+        process = SimpleNamespace(stdin=stream)
+        _send_token_and_close_stdin(process, b"X")
+        self.assertEqual(stream.getvalue(), b"X")
+        self.assertTrue(stream.closed)
+        self.assertIsNone(process.stdin)
+
     def test_systemd_usec_parser_handles_systemd_time_suffixes(self):
         self.assertEqual(_usec("600ms"), 600_000)
         self.assertEqual(_usec("100ms"), 100_000)
