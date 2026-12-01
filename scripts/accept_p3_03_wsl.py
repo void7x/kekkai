@@ -328,6 +328,68 @@ def _wait_for_result(unit: str, expected: str, timeout: float) -> dict[str, str]
     )
 
 
+def _remove_preserved_runtime(runtime_name: str) -> tuple[bool, str | None]:
+    """Remove only this runner's verified DynamicUser RuntimeDirectory residue."""
+    if not re.fullmatch(r"kekkai-p3-03-accept-[0-9a-f]{12}-limits", runtime_name):
+        return False, f"Refusing unexpected runtime directory name: {runtime_name!r}"
+    helper = r'''
+import os, pathlib, stat, sys
+name = sys.argv[1]
+if name != pathlib.Path(name).name or not name.startswith("kekkai-p3-03-accept-") or not name.endswith("-limits"):
+    raise RuntimeError("unexpected runtime directory name")
+link = pathlib.Path("/run") / name
+target = pathlib.Path("/run/private") / name
+link_exists = os.path.lexists(link)
+target_exists = os.path.lexists(target)
+if not link_exists and not target_exists:
+    print("absent")
+    raise SystemExit(0)
+if link_exists:
+    link_info = os.lstat(link)
+    if not stat.S_ISLNK(link_info.st_mode) or link_info.st_uid != 0:
+        raise RuntimeError("runtime compatibility path is not the expected root-owned symlink")
+    if os.readlink(link) != f"private/{name}":
+        raise RuntimeError("runtime compatibility symlink target does not match this attempt")
+if target_exists:
+    target_info = os.lstat(target)
+    if (not stat.S_ISDIR(target_info.st_mode) or stat.S_ISLNK(target_info.st_mode)
+            or target_info.st_uid == 0 or stat.S_IMODE(target_info.st_mode) != 0o700):
+        raise RuntimeError("private runtime target is not the expected non-root-owned mode-0700 directory")
+    with os.scandir(target) as entries:
+        names = sorted(entry.name for entry in entries)
+    if names not in ([], ["input.txt"]):
+        raise RuntimeError(f"unexpected private runtime contents: {names!r}")
+    if names == ["input.txt"]:
+        placeholder = target / "input.txt"
+        info = os.lstat(placeholder)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != 0o644 or info.st_size != 0 or info.st_nlink != 1):
+            raise RuntimeError("bind-mount placeholder is not the expected empty root-owned input.txt")
+        os.unlink(placeholder)
+    os.rmdir(target)
+if link_exists:
+    os.unlink(link)
+for directory in (pathlib.Path("/run/private"), pathlib.Path("/run")):
+    try:
+        fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except FileNotFoundError:
+        pass
+print("removed")
+'''
+    result = _run(
+        [str(PYTHON), "-c", helper, runtime_name],
+        privileged=True, timeout=5, check=False,
+    )
+    if result.returncode != 0:
+        detail = result.stderr.decode("utf-8", errors="replace")[-1000:]
+        return False, f"Guarded RuntimeDirectory cleanup refused or failed: {detail}"
+    return True, None
+
+
 def _cleanup_unit(
     unit: str, original_cgroup: str | None, runtime_name: str | None = None,
 ) -> tuple[bool, str | None]:
@@ -336,9 +398,11 @@ def _cleanup_unit(
         if current.get("LoadState") == "not-found":
             if original_cgroup and not _cgroup_empty(original_cgroup):
                 return False, f"Unit is gone but its recorded cgroup is not empty: {original_cgroup}"
+            if runtime_name:
+                removed, detail = _remove_preserved_runtime(runtime_name)
+                if not removed:
+                    return False, detail
             ACTIVE_UNITS.discard(unit)
-            if runtime_name and os.path.lexists(f"/run/{runtime_name}"):
-                return False, f"Unit is gone but its preserved RuntimeDirectory remains: /run/{runtime_name}"
             return True, None
         if current.get("ActiveState") not in ("inactive", "failed"):
             stopped = _run([str(SYSTEMCTL), "stop", unit], privileged=True, timeout=10, check=False)
@@ -366,8 +430,10 @@ def _cleanup_unit(
             )
             if reset.returncode not in (0, 1):
                 return False, reset.stderr.decode("utf-8", errors="replace")[:1000]
-        if runtime_name and os.path.lexists(f"/run/{runtime_name}"):
-            return False, f"systemd clean left the RuntimeDirectory in place: /run/{runtime_name}"
+        if runtime_name:
+            removed, detail = _remove_preserved_runtime(runtime_name)
+            if not removed:
+                return False, detail
         ACTIVE_UNITS.discard(unit)
         return True, None
     except AcceptanceError as exc:
