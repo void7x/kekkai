@@ -52,10 +52,10 @@ def _signal_handler(signum: int, _frame: Any) -> None:
 
 def _decode_host_text(raw: bytes) -> str:
     """Decode text emitted by Windows interop, including UTF-16LE stdout."""
-    if raw.startswith((b"\\xff\\xfe", b"\\xfe\\xff")):
-        return raw.decode("utf-16", errors="replace").strip("\\x00\\r\\n ")
-    if b"\\x00" in raw[:128]:
-        return raw.decode("utf-16-le", errors="replace").strip("\\x00\\r\\n ")
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace").strip("\x00\r\n ")
+    if b"\x00" in raw[:128]:
+        return raw.decode("utf-16-le", errors="replace").strip("\x00\r\n ")
     return raw.decode("utf-8", errors="replace").strip()
 
 
