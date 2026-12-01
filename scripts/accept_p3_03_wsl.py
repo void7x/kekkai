@@ -464,14 +464,27 @@ def _cleanup_unit(
             time.sleep(0.2)
         if current.get("LoadState") != "not-found":
             cgroup = original_cgroup or current.get("ControlGroup")
-            if not _cgroup_empty(cgroup):
-                return False, f"Service cgroup is not verified empty: {cgroup!r}"
-            clean = _run(
-                [str(SYSTEMCTL), "clean", "--what=runtime", unit],
-                privileged=True, timeout=8, check=False,
-            )
-            if clean.returncode != 0:
-                return False, clean.stderr.decode("utf-8", errors="replace")[:1000]
+            if cgroup:
+                if not _cgroup_empty(cgroup):
+                    return False, f"Service cgroup is not verified empty: {cgroup!r}"
+            else:
+                # systemd may remove the cgroup and clear ControlGroup as soon
+                # as a failed transient service is fully stopped. Accept that
+                # state only when both manager PIDs are zero and the unit is
+                # already inactive/failed.
+                stopped = current.get("ActiveState") in ("inactive", "failed")
+                no_manager_process = current.get("MainPID") == "0" and current.get("ControlPID") == "0"
+                if not (stopped and no_manager_process):
+                    return False, "Unit has no verifiable cgroup but is not confirmed stopped"
+            # Runtime cleanup is relevant only to units that created a
+            # RuntimeDirectory. Other transient services have nothing to clean.
+            if runtime_name:
+                clean = _run(
+                    [str(SYSTEMCTL), "clean", "--what=runtime", unit],
+                    privileged=True, timeout=8, check=False,
+                )
+                if clean.returncode != 0:
+                    return False, clean.stderr.decode("utf-8", errors="replace")[:1000]
             reset = _run(
                 [str(SYSTEMCTL), "reset-failed", unit],
                 privileged=True, timeout=5, check=False,
