@@ -84,6 +84,13 @@ class DashboardRouteTests(unittest.TestCase):
         self.assertIn(b"No crash or hang observations have been imported", response.data)
         self.assertNotIn(b"0 findings", response.data)
 
+    def test_security_headers_are_present(self):
+        response = self.client.get("/overview")
+        self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(response.headers["X-Frame-Options"], "DENY")
+        self.assertEqual(response.headers["Referrer-Policy"], "no-referrer")
+        self.assertIn("default-src 'self'", response.headers["Content-Security-Policy"])
+
     def test_dashboard_does_not_change_database(self):
         before = self.db_path.read_bytes()
         for path in ("/overview", "/campaigns", "/targets-builds", "/evidence", "/sanitizer", "/progress"):
