@@ -22,6 +22,18 @@ def create_app(test_config=None):
 
     db.init_app(app)
 
+    @app.after_request
+    def add_security_headers(response):
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; style-src 'self'; img-src 'self' data:; "
+            "script-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+        )
+        return response
+
     @app.get("/healthz")
     def healthz():
         try:
