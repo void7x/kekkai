@@ -1,14 +1,61 @@
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark"><title>{{ title }} · KEKKAI</title><link rel="stylesheet" href="{{ url_for('static', filename='dashboard.css') }}"></head>
-<body><div class="shell">
-<aside class="sidebar"><a class="brand" href="{{ url_for('overview') }}"><span class="brand-mark">K</span><span>KEKKAI<small>SECURITY RESEARCH</small></span></a><p class="nav-label">WORKSPACE</p><nav>
-<a class="{{ 'active' if active == 'overview' else '' }}" href="{{ url_for('overview') }}">Overview</a>
-<a class="{{ 'active' if active == 'campaigns' else '' }}" href="{{ url_for('campaigns') }}">Campaigns</a>
-<a class="{{ 'active' if active == 'targets-builds' else '' }}" href="{{ url_for('targets_builds') }}">Targets & Builds</a>
-<a class="{{ 'active' if active == 'evidence' else '' }}" href="{{ url_for('evidence') }}">Evidence</a>
-<a class="{{ 'active' if active == 'sanitizer' else '' }}" href="{{ url_for('sanitizer') }}">Sanitizer Analysis</a>
-<a class="{{ 'active' if active == 'progress' else '' }}" href="{{ url_for('progress') }}">Project Progress</a>
-</nav><div class="sidebar-bottom"><span class="live-dot"></span> LOCAL READ-ONLY MODE<small>SQLite evidence store · schema v2</small></div></aside>
-<main class="main"><header class="topbar"><div><p class="eyebrow">KEKKAI / RESEARCH CONSOLE</p><h1>{{ title }}</h1><p class="subtitle">{{ subtitle }}</p></div><span class="readonly">READ ONLY</span></header>
-<div class="content">{% block content %}{% endblock %}</div><footer>KEKKAI · Evidence first. Conclusions require review.</footer></main></div></body></html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="kekkai-csrf" content="{{ csrf_token }}">
+  <title>{{ title }} · KEKKAI</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='dashboard.css') }}">
+  <script src="{{ url_for('static', filename='dashboard.js') }}" defer></script>
+</head>
+<body>
+  <div class="app-frame">
+    <aside class="rail">
+      <a class="wordmark" href="{{ url_for('console') }}" aria-label="Kekkai command centre">
+        <span class="mark" aria-hidden="true">K<span class="mark-cut"></span></span>
+        <span class="wordmark-copy">KEKKAI<small>LOCAL SECURITY RESEARCH</small></span>
+      </a>
+
+      <p class="rail-caption">RESEARCH WORKSPACE</p>
+      <nav class="primary-nav" aria-label="Research workspace">
+        <a class="{{ 'selected' if active == 'console' else '' }}" href="{{ url_for('console') }}"><span class="nav-index">01</span>Command centre</a>
+        <a class="{{ 'selected' if active == 'campaigns' else '' }}" href="{{ url_for('campaigns') }}"><span class="nav-index">02</span>Campaigns</a>
+        <a class="{{ 'selected' if active == 'targets-builds' else '' }}" href="{{ url_for('targets_builds') }}"><span class="nav-index">03</span>Targets &amp; builds</a>
+        <a class="{{ 'selected' if active == 'evidence' else '' }}" href="{{ url_for('evidence') }}"><span class="nav-index">04</span>Evidence</a>
+        <a class="{{ 'selected' if active == 'sanitizer' else '' }}" href="{{ url_for('sanitizer') }}"><span class="nav-index">05</span>Sanitizer replay</a>
+        <a class="{{ 'selected' if active == 'progress' else '' }}" href="{{ url_for('progress') }}"><span class="nav-index">06</span>Pipeline</a>
+      </nav>
+
+      <div class="rail-foot">
+        <span class="machine-led"></span>LOCAL OPERATOR CONSOLE
+        <small class="rail-foot-note">Pinned target · controlled worker operations</small>
+      </div>
+    </aside>
+
+    <main class="work-area">
+      <header class="masthead">
+        <div>
+          <div class="crumb">KEKKAI <span>/</span> {{ title|upper }}</div>
+          <h1>{{ title }}</h1>
+          <p>{{ subtitle }}</p>
+        </div>
+        <div class="masthead-meta">
+          <span class="target-tag">TARGET<b>LIBPNG 1.6.59</b></span>
+          <span class="local-tag"><i></i>LOCAL ONLY</span>
+        </div>
+      </header>
+
+      <div class="page-content">
+        {% block content %}{% endblock %}
+      </div>
+
+      <footer class="page-foot">
+        <span>KEKKAI / LOCAL RESEARCH CONSOLE</span>
+        <span>Evidence first. Conclusions require review.</span>
+      </footer>
+    </main>
+  </div>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>
