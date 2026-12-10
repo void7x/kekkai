@@ -215,14 +215,16 @@ def create_app(test_config=None):
     def api_campaign_start():
         if not csrf_ok():
             return action_error("Request origin or session token was not accepted.", 403)
-        body = request.get_json(silent=True) or {}
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return action_error("Expected a JSON object.")
         if body.get("confirm") != "RUN LIBPNG CAMPAIGN":
             return action_error("Type RUN LIBPNG CAMPAIGN to authorize the bounded run.", 400)
         try:
             db.get_db()
             result = operations.start_campaign(app.config.get("KEKKAI_EVIDENCE_DB"))
             return jsonify({"ok": True, "task": result}), 202
-        except (db.DashboardDatabaseError, operations.OperatorError):
+        except (db.DashboardDatabaseError, operations.OperatorError, OSError, ValueError):
             return action_error("Campaign could not be started. Check target readiness and the worker log.", 409)
 
     @app.post("/api/actions/campaign/stop")
@@ -238,7 +240,9 @@ def create_app(test_config=None):
     def api_evidence_import():
         if not csrf_ok():
             return action_error("Request origin or session token was not accepted.", 403)
-        body = request.get_json(silent=True) or {}
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return action_error("Expected a JSON object.")
         uid = body.get("campaign_uid")
         try:
             connection = db.get_db()
@@ -256,7 +260,9 @@ def create_app(test_config=None):
     def api_sanitizer_run():
         if not csrf_ok():
             return action_error("Request origin or session token was not accepted.", 403)
-        body = request.get_json(silent=True) or {}
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return action_error("Expected a JSON object.")
         uid = body.get("observation_uid")
         build_id = body.get("diagnostic_build_id")
         if type(build_id) is not int:
