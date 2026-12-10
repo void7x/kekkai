@@ -8,6 +8,7 @@ from dashboard.data import (
     list_campaigns,
     list_observations,
     list_sanitizer_runs,
+    list_targets,
 )
 
 
@@ -16,7 +17,7 @@ def make_connection():
     connection.row_factory = sqlite3.Row
     connection.executescript(
         """
-        CREATE TABLE targets (id INTEGER PRIMARY KEY, name TEXT);
+        CREATE TABLE targets (id INTEGER PRIMARY KEY, name TEXT, description TEXT, created_at TEXT);
         CREATE TABLE target_versions (id INTEGER PRIMARY KEY, target_id INTEGER, version TEXT);
         CREATE TABLE builds (
             id INTEGER PRIMARY KEY, target_id INTEGER, target_version_id INTEGER,
@@ -31,9 +32,7 @@ def make_connection():
             saved_crashes_reported INTEGER, saved_hangs_reported INTEGER,
             started_at TEXT, ended_at TEXT
         );
-        CREATE TABLE artifacts (
-            id INTEGER PRIMARY KEY, sha256 TEXT, size_bytes INTEGER
-        );
+        CREATE TABLE artifacts (id INTEGER PRIMARY KEY, sha256 TEXT, size_bytes INTEGER);
         CREATE TABLE observations (
             id INTEGER PRIMARY KEY, observation_uid TEXT, target_id INTEGER,
             target_version_id INTEGER, build_id INTEGER, campaign_id INTEGER,
@@ -42,13 +41,15 @@ def make_connection():
             ingested_at TEXT
         );
         CREATE TABLE sanitizer_runs (
-            id INTEGER PRIMARY KEY, run_uid TEXT, execution_status TEXT, assessment TEXT,
-            sanitizer_families_json TEXT, attempt_started_at TEXT, attempt_finished_at TEXT,
-            cleanup_status TEXT, stdout_capture_state TEXT, stderr_capture_state TEXT,
-            observation_id INTEGER, target_id INTEGER, target_version_id INTEGER,
-            diagnostic_build_id INTEGER
+            id INTEGER PRIMARY KEY, run_uid TEXT, source_build_id INTEGER, campaign_id INTEGER,
+            observation_id INTEGER, diagnostic_build_id INTEGER, original_artifact_id INTEGER,
+            execution_status TEXT, harness_exec_succeeded INTEGER, exit_code INTEGER,
+            signal_number INTEGER, assessment TEXT, sanitizer_families_json TEXT,
+            cleanup_status TEXT, attempt_started_at TEXT, attempt_finished_at TEXT,
+            execution_started_at TEXT, execution_finished_at TEXT,
+            stdout_capture_state TEXT, stderr_capture_state TEXT
         );
-        INSERT INTO targets VALUES (1, 'libpng');
+        INSERT INTO targets VALUES (1, 'libpng', 'PNG target', '2026-12-01T00:00:00.000000Z');
         INSERT INTO target_versions VALUES (1, 1, '1.6.59');
         INSERT INTO builds VALUES
             (1, 1, 1, 'afl-ubsan', 'fuzz', 'completed', 'clang 21', 'Release',
@@ -98,43 +99,47 @@ class DashboardDataTests(unittest.TestCase):
         self.assertEqual(rows[0]["build_role"], "diagnostic_replay")
         self.assertEqual(rows[0]["build_status"], "completed")
 
+    def test_targets_include_recorded_counts(self):
+        row = list_targets(self.connection)[0]
+        self.assertEqual(row["name"], "libpng")
+        self.assertEqual(row["version_count"], 1)
+        self.assertEqual(row["build_count"], 2)
+        self.assertEqual(row["campaign_count"], 1)
+
     def test_observation_query_preserves_original_artifact_hash(self):
         self.connection.execute("INSERT INTO artifacts VALUES (1, ?, 4)", ("a" * 64,))
         self.connection.execute(
-            """
-            INSERT INTO observations VALUES
+            """INSERT INTO observations VALUES
             (1, ?, 1, 1, 1, 1, 1, 'crash', 'default', 'id:000001',
-             11, NULL, '2026-12-01T00:02:00.000000Z')
-            """,
+             11, NULL, '2026-12-01T00:02:00.000000Z')""",
             ("obs-" + "b" * 64,),
         )
         row = list_observations(self.connection)[0]
         self.assertEqual(row["artifact_sha256"], "a" * 64)
         self.assertEqual(row["observation_kind"], "crash")
 
-    def test_sanitizer_query_returns_only_persisted_runs(self):
-        self.connection.execute(
-            """
-            INSERT INTO observations VALUES
-            (1, ?, 1, 1, 1, 1, 1, 'crash', 'default', 'id:000001',
-             11, NULL, '2026-12-01T00:02:00.000000Z')
-            """,
-            ("obs-" + "b" * 64,),
-        )
+    def test_sanitizer_query_uses_schema_v2_columns_and_provenance(self):
         self.connection.execute("INSERT INTO artifacts VALUES (1, ?, 4)", ("a" * 64,))
         self.connection.execute(
-            """
-            INSERT INTO sanitizer_runs VALUES
-            (1, '12345678-1234-4234-8234-123456789abc', 'exited',
-             'no_signature_observed', '[]',
+            """INSERT INTO observations VALUES
+            (1, ?, 1, 1, 1, 1, 1, 'crash', 'default', 'id:000001',
+             11, NULL, '2026-12-01T00:02:00.000000Z')""",
+            ("obs-" + "b" * 64,),
+        )
+        self.connection.execute(
+            """INSERT INTO sanitizer_runs VALUES
+            (1, '12345678-1234-4234-8234-123456789abc', 1, 1, 1, 2, 1,
+             'exited', 1, 0, NULL, 'no_signature_observed', '[]', 'complete',
              '2026-12-02T00:00:00.000000Z', '2026-12-02T00:00:01.000000Z',
-             'complete', 'complete', 'complete', 1, 1, 1, 2)
-            """
+             '2026-12-02T00:00:00.100000Z', '2026-12-02T00:00:00.900000Z',
+             'complete', 'complete')"""
         )
         rows = list_sanitizer_runs(self.connection)
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["assessment"], "no_signature_observed")
         self.assertEqual(rows[0]["observation_uid"], "obs-" + "b" * 64)
+        self.assertEqual(rows[0]["source_build_profile"], "afl-ubsan")
+        self.assertEqual(rows[0]["diagnostic_build_profile"], "asan-ubsan")
 
 
 if __name__ == "__main__":
