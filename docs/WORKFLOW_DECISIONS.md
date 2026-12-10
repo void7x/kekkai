@@ -114,7 +114,9 @@ Show differences in source revision, compiler, flags, harness, corpus and other 
 Use SQLite for structured metadata and a filesystem artifact store for large files. Reports should connect each conclusion to its original evidence, reproduction attempts and experiment configuration.
 
 ### Step I — Dashboard and optional AI
-Add the local Flask dashboard after the command-line core workflow is stable. Begin with read-only views. Optional AI may explain evidence and propose investigation questions; it cannot certify a vulnerability, set severity as fact or change finding status.
+Add the local Flask dashboard after the command-line core workflow is stable. Dashboard query connections remain read-only. Optional AI may explain evidence and propose investigation questions; it cannot certify a vulnerability, set severity as fact or change finding status.
+
+**Owner-approved local operator-console extension — 2026-12-10:** The local Flask console may expose a narrow set of fixed operations through a separate worker process: start/stop the reviewed 300-second libpng campaign, import a completed campaign through the existing evidence-ingestion API, and replay one selected imported observation through the existing sanitizer collector. Campaign start requires an explicit typed confirmation; no campaign starts on page load. The browser cannot pass arbitrary commands, paths, targets, or resource limits. Core APIs retain responsibility for validation, process cleanup, evidence preservation and database mutations. This is a controlled local-console exception, not permission for a general command runner or remote scanner.
 
 ## 5. Finding lifecycle and language
 
