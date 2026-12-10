@@ -86,6 +86,19 @@ class OperatorConsoleRouteTests(unittest.TestCase):
         self.assertIn(b"Run 300-second campaign", console.data)
         self.assertIn(b"RUN LIBPNG CAMPAIGN", self.client.get("/static/dashboard.js").data)
 
+    def test_shared_shell_matches_operational_styles_and_assets(self):
+        response = self.client.get("/console")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b'class="app-frame"', response.data)
+        self.assertIn(b'class="rail"', response.data)
+        self.assertIn(b'class="work-area"', response.data)
+        self.assertIn(b'class="page-content"', response.data)
+        self.assertIn(b'name="kekkai-csrf" content="test-token"', response.data)
+        self.assertIn(b"dashboard.css", response.data)
+        self.assertIn(b"dashboard.js", response.data)
+        self.assertNotIn(b'class="shell"', response.data)
+        self.assertNotIn(b"READ ONLY</span>", response.data)
+
     def test_console_state_reads_actual_adapter_and_database(self):
         response = self.client.get("/api/state")
         self.assertEqual(response.status_code, 200)
