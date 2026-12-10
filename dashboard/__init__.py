@@ -115,12 +115,15 @@ def create_app(test_config=None):
     def targets_builds():
         try:
             connection = db.get_db()
+            snapshot = operations.console_snapshot(
+                connection, app.config.get("KEKKAI_EVIDENCE_DB")
+            )
             return render_section(
                 "Targets & Builds",
                 "Pinned target identity, reviewed build profiles and recorded provenance.",
                 "targets-builds", "targets-builds",
                 targets=data.list_targets(connection), builds=data.list_builds(connection),
-                target=operations.console_snapshot(connection, app.config.get("KEKKAI_EVIDENCE_DB"))["target"],
+                target=snapshot["target"], snapshot=snapshot,
             )
         except (db.DashboardDatabaseError, operations.OperatorError, sqlite3.Error):
             return render_template(
