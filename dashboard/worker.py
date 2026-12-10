@@ -51,6 +51,7 @@ def main() -> int:
                 "exit_code": result.exit_code,
                 "message": result.message,
             }, sort_keys=True))
+            return 0 if result.status.value == "completed" else 1
         elif args.action == "import":
             if not UID.fullmatch(args.campaign_uid):
                 raise ValueError("Invalid campaign UID.")
