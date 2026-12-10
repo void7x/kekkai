@@ -110,11 +110,14 @@ def list_sanitizer_runs(connection: sqlite3.Connection) -> list[dict[str, Any]]:
                original.sha256 AS original_artifact_sha256
         FROM sanitizer_runs sr
         JOIN observations o ON o.id = sr.observation_id
-        JOIN targets t ON t.id = sr.target_id
-        JOIN target_versions tv ON tv.id = sr.target_version_id AND tv.target_id = sr.target_id
-        JOIN campaigns c ON c.id = sr.campaign_id
+        JOIN targets t ON t.id = o.target_id
+        JOIN target_versions tv ON tv.id = o.target_version_id AND tv.target_id = o.target_id
+        JOIN campaigns c ON c.id = sr.campaign_id AND c.target_id = o.target_id
+             AND c.target_version_id = o.target_version_id AND c.build_id = sr.source_build_id
         JOIN builds source ON source.id = sr.source_build_id
+             AND source.target_id = o.target_id AND source.target_version_id = o.target_version_id
         JOIN builds diagnostic ON diagnostic.id = sr.diagnostic_build_id
+             AND diagnostic.target_id = o.target_id AND diagnostic.target_version_id = o.target_version_id
         JOIN artifacts original ON original.id = sr.original_artifact_id
         ORDER BY sr.attempt_started_at DESC, sr.id DESC LIMIT {PAGE_SIZE}
     """)
