@@ -13,7 +13,6 @@ import stat
 import subprocess
 import sys
 import threading
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -124,7 +123,19 @@ def disk_campaigns(raw_db_path: str | os.PathLike[str] | None) -> list[dict[str,
         return []
     campaigns: list[dict[str, Any]] = []
     try:
-        entries = sorted(parent.iterdir(), key=lambda p: p.stat().st_mtime_ns, reverse=True)
+        entries_with_times = []
+        for entry in parent.iterdir():
+            try:
+                info = entry.lstat()
+            except OSError:
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                entries_with_times.append((info.st_mtime_ns, entry))
+        entries = [
+            entry for _, entry in sorted(
+                entries_with_times, key=lambda item: item[0], reverse=True
+            )
+        ]
     except OSError:
         return []
     for directory in entries[:100]:
