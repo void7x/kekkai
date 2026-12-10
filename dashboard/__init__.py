@@ -85,7 +85,7 @@ def create_app(test_config=None):
                 "Operate the pinned libpng research pipeline and inspect its evidence.",
                 "console", "console", snapshot=snapshot
             )
-        except (db.DashboardDatabaseError, operations.OperatorError, sqlite3.Error):
+        except (db.DashboardDatabaseError, operations.OperatorError, sqlite3.Error, OSError, ValueError):
             app.logger.warning("KEKKAI command centre could not load")
             return render_template(
                 "dashboard/error.html", title="Console unavailable",
@@ -105,7 +105,7 @@ def create_app(test_config=None):
                 stored_campaigns=data.list_campaigns(connection),
                 task=snapshot["task"],
             )
-        except (db.DashboardDatabaseError, operations.OperatorError, sqlite3.Error):
+        except (db.DashboardDatabaseError, operations.OperatorError, sqlite3.Error, OSError, ValueError):
             return render_template(
                 "dashboard/error.html", title="Campaign records unavailable",
                 message="The campaign store or evidence database could not be read."
@@ -125,7 +125,7 @@ def create_app(test_config=None):
                 targets=data.list_targets(connection), builds=data.list_builds(connection),
                 target=snapshot["target"], snapshot=snapshot,
             )
-        except (db.DashboardDatabaseError, operations.OperatorError, sqlite3.Error):
+        except (db.DashboardDatabaseError, operations.OperatorError, sqlite3.Error, OSError, ValueError):
             return render_template(
                 "dashboard/error.html", title="Target information unavailable",
                 message="The evidence database or adapter configuration could not be read."
@@ -144,7 +144,7 @@ def create_app(test_config=None):
                 observations=data.list_observations(db.get_db()),
                 campaigns=snapshot["campaigns"], task=snapshot["task"],
             )
-        except (db.DashboardDatabaseError, operations.OperatorError, sqlite3.Error):
+        except (db.DashboardDatabaseError, operations.OperatorError, sqlite3.Error, OSError, ValueError):
             return render_template(
                 "dashboard/error.html", title="Evidence unavailable",
                 message="The evidence database or campaign volume could not be read."
@@ -175,7 +175,7 @@ def create_app(test_config=None):
                 sanitizer_runs=data.list_sanitizer_runs(connection),
                 task=operations.task_snapshot(),
             )
-        except (db.DashboardDatabaseError, sqlite3.Error):
+        except (db.DashboardDatabaseError, sqlite3.Error, OSError, ValueError):
             return render_template(
                 "dashboard/error.html", title="Sanitizer data unavailable",
                 message="The evidence database could not be read."
@@ -193,7 +193,7 @@ def create_app(test_config=None):
                     connection, app.config.get("KEKKAI_EVIDENCE_DB")
                 )
             )
-        except (db.DashboardDatabaseError, operations.OperatorError, sqlite3.Error):
+        except (db.DashboardDatabaseError, operations.OperatorError, sqlite3.Error, OSError, ValueError):
             return render_template(
                 "dashboard/error.html", title="Pipeline status unavailable",
                 message="The evidence database or adapter configuration could not be read."
@@ -208,7 +208,7 @@ def create_app(test_config=None):
                     db.get_db(), app.config.get("KEKKAI_EVIDENCE_DB")
                 ),
             })
-        except (db.DashboardDatabaseError, operations.OperatorError, sqlite3.Error):
+        except (db.DashboardDatabaseError, operations.OperatorError, sqlite3.Error, OSError, ValueError):
             return jsonify({"ok": False, "error": "Console state is unavailable."}), 503
 
     @app.post("/api/actions/campaign/start")
