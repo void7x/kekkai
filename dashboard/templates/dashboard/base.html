@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark"><title>{{ title }} · KEKKAI</title><link rel="stylesheet" href="{{ url_for('static', filename='dashboard.css') }}"></head>
+<body><div class="shell">
+<aside class="sidebar"><a class="brand" href="{{ url_for('overview') }}"><span class="brand-mark">K</span><span>KEKKAI<small>SECURITY RESEARCH</small></span></a><p class="nav-label">WORKSPACE</p><nav>
+<a class="{{ 'active' if active == 'overview' else '' }}" href="{{ url_for('overview') }}">Overview</a>
+<a class="{{ 'active' if active == 'campaigns' else '' }}" href="{{ url_for('campaigns') }}">Campaigns</a>
+<a class="{{ 'active' if active == 'targets-builds' else '' }}" href="{{ url_for('targets_builds') }}">Targets & Builds</a>
+<a class="{{ 'active' if active == 'evidence' else '' }}" href="{{ url_for('evidence') }}">Evidence</a>
+<a class="{{ 'active' if active == 'sanitizer' else '' }}" href="{{ url_for('sanitizer') }}">Sanitizer Analysis</a>
+<a class="{{ 'active' if active == 'progress' else '' }}" href="{{ url_for('progress') }}">Project Progress</a>
+</nav><div class="sidebar-bottom"><span class="live-dot"></span> LOCAL READ-ONLY MODE<small>SQLite evidence store · schema v2</small></div></aside>
+<main class="main"><header class="topbar"><div><p class="eyebrow">KEKKAI / RESEARCH CONSOLE</p><h1>{{ title }}</h1><p class="subtitle">{{ subtitle }}</p></div><span class="readonly">READ ONLY</span></header>
+<div class="content">{% block content %}{% endblock %}</div><footer>KEKKAI · Evidence first. Conclusions require review.</footer></main></div></body></html>
